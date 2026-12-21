@@ -43,6 +43,7 @@ from ogx_configuration import convert_legacy_config_at_load
 from quota.quota_limiter import QuotaLimiter
 from quota.quota_limiter_factory import QuotaLimiterFactory
 from quota.token_usage_history import TokenUsageHistory
+from utils.checks import InvalidConfigurationError
 
 logger = get_logger(__name__)
 
@@ -131,6 +132,11 @@ class AppConfig:  # pylint: disable=too-many-public-methods
         """
         with open(filename, encoding="utf-8") as fin:
             config_dict = yaml.safe_load(fin)
+            if not isinstance(config_dict, dict):
+                raise InvalidConfigurationError(
+                    f"Configuration file {filename} must contain a mapping at "
+                    f"the top level, not {type(config_dict).__name__}"
+                )
             # A file still on the two-file form is converted here, before the
             # environment variables are resolved, so the lifted run.yaml stays
             # raw for OGX as a migrated file's native_override would.
