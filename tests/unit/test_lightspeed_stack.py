@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-from pydantic import ValidationError
 
 import lightspeed_stack
 from configuration import AppConfig
@@ -147,23 +146,28 @@ def run_main_with_config(
     main()
 
 
-def test_main_rejects_legacy_two_file_config(
+def test_main_starts_a_legacy_two_file_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A config that still names library_client_config_path fails at startup (LCORE-3695).
+    """A config that still names library_client_config_path starts, converted in memory.
 
-    The two-file setup was removed in 0.8; the error names --migrate-config.
+    0.8 removed the field; a file that still uses it is converted at load as
+    --migrate-config would convert it, and one ERROR line names that command.
     """
     run_yaml = tmp_path / "run.yaml"
-    run_yaml.write_text("version: 2\n", encoding="utf-8")
+    run_yaml.write_text("version: 2\napis: [inference]\n", encoding="utf-8")
     config_yaml = COMMON_CONFIG_SECTIONS + f"""
 ogx:
   use_as_library_client: true
   library_client_config_path: {run_yaml}
 """
-    with pytest.raises(ValidationError, match="lightspeed-stack --migrate-config"):
+    with caplog.at_level(logging.ERROR):
         run_main_with_config(config_yaml, tmp_path, monkeypatch)
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "--migrate-config" in errors[0]
 
 
 def test_main_does_not_warn_in_unified_mode(

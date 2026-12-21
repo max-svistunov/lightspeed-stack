@@ -39,6 +39,7 @@ from models.config import (
     SplunkConfiguration,
     UserDataCollection,
 )
+from ogx_configuration import convert_legacy_config_at_load
 from quota.quota_limiter import QuotaLimiter
 from quota.quota_limiter_factory import QuotaLimiterFactory
 from quota.token_usage_history import TokenUsageHistory
@@ -130,6 +131,10 @@ class AppConfig:  # pylint: disable=too-many-public-methods
         """
         with open(filename, encoding="utf-8") as fin:
             config_dict = yaml.safe_load(fin)
+            # A file still on the two-file form is converted here, before the
+            # environment variables are resolved, so the lifted run.yaml stays
+            # raw for OGX as a migrated file's native_override would.
+            config_dict = convert_legacy_config_at_load(config_dict, filename)
             config_dict = replace_env_vars_preserving_native_override(config_dict)
             self.init_from_dict(config_dict)
 
