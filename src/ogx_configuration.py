@@ -20,6 +20,7 @@ Two related responsibilities live here:
 
 import copy
 import os
+import re
 from argparse import ArgumentParser
 from pathlib import Path
 from typing import Any, Final, Optional
@@ -1813,6 +1814,323 @@ def convert_legacy_config_at_load(
     return converted
 
 
+# OGX inference provider_type -> the high-level ``inference.providers`` type
+# the 0.8 provider registry serves. OGX types without a registry provider
+# (remote::ollama, inline::meta-reference, ...) have no entry and are skipped
+# by the derivation with a warning.
+OGX_TO_INFERENCE_TYPE: Final[dict[str, str]] = {
+    "remote::openai": "openai",
+    "remote::azure": "azure",
+    "remote::vertexai": "vertexai",
+    "remote::bedrock": "bedrock",
+    "remote::vllm": "vllm",
+    "remote::watsonx": "watsonx",
+    "inline::sentence-transformers": "sentence_transformers",
+}
+
+# Per high-level type: OGX provider config key -> high-level ``config`` field.
+# Keys not listed are carried under ``extra`` so nothing the operator wrote is
+# lost; ``allowed_models`` is handled separately.
+INFERENCE_CONFIG_KEYS: Final[dict[str, dict[str, str]]] = {
+    "openai": {"api_key": "api_key", "base_url": "base_url", "url": "base_url"},
+    "azure": {
+        "api_key": "api_key",
+        "api_base": "base_url",
+        "base_url": "base_url",
+        "api_version": "api_version",
+    },
+    "vertexai": {"project": "project", "location": "location"},
+    "bedrock": {
+        "region_name": "region",
+        "region": "region",
+        "profile_name": "profile_name",
+        "api_key": "api_key",
+    },
+    "vllm": {
+        "api_token": "api_key",
+        "api_key": "api_key",
+        "url": "base_url",
+        "base_url": "base_url",
+    },
+    "watsonx": {
+        "api_key": "api_key",
+        "project_id": "project_id",
+        "url": "base_url",
+        "base_url": "base_url",
+    },
+    "sentence_transformers": {"device": "device", "cache_dir": "cache_dir"},
+}
+
+INFERENCE_PROVIDERS_DOC: Final[str] = (
+    "https://lightspeed-core.github.io/lightspeed-stack/migrations/v0.8.0.html"
+    "#inference-providers-derived-at-start-declare-them-for-good"
+)
+
+_MODEL_TYPES: Final[frozenset[str]] = frozenset({"llm", "embedding", "rerank"})
+_CONDITIONAL_ID = re.compile(r"^\$\{env\.[A-Za-z_][A-Za-z0-9_]*:\+([a-z0-9_-]+)\}$")
+_PROVIDER_ID = re.compile(r"^[a-z0-9_-]+$")
+
+
+def ogx_inference_sources(
+    lcs_config: dict[str, Any], config_file_dir: Optional[str] = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the OGX inference providers and registered models a configuration brings.
+
+    They come from ``ogx.config.native_override`` when it defines
+    ``providers.inference``, otherwise from the profile file, otherwise there
+    are none: the shipped baseline carries no LLM provider since 0.8. Models
+    are read from ``registered_resources.models`` (OGX v2) or the older
+    top-level ``models`` list of the same source.
+
+    Parameters:
+        lcs_config: Parsed lightspeed-stack.yaml.
+        config_file_dir: Directory of the file, for a relative ``profile``.
+
+    Returns:
+        The ``providers.inference`` list and the models list, both possibly
+        empty.
+
+    """
+    unified = ogx_config_section(lcs_config).get("config")
+    if not isinstance(unified, dict):
+        return [], []
+    sources: list[dict[str, Any]] = []
+    override = unified.get("native_override")
+    if isinstance(override, dict):
+        sources.append(override)
+    profile = unified.get("profile")
+    if profile:
+        try:
+            with open(
+                _resolve_profile_path(profile, config_file_dir), encoding="utf-8"
+            ) as file:
+                loaded = yaml.safe_load(file)
+        except (OSError, yaml.YAMLError):
+            loaded = None
+        if isinstance(loaded, dict):
+            sources.append(loaded)
+    for source in sources:
+        providers = source.get("providers")
+        inference = providers.get("inference") if isinstance(providers, dict) else None
+        if isinstance(inference, list) and inference:
+            registered = source.get("registered_resources")
+            models = registered.get("models") if isinstance(registered, dict) else None
+            if not isinstance(models, list):
+                models = source.get("models")
+            return (
+                [p for p in inference if isinstance(p, dict)],
+                (
+                    [m for m in models if isinstance(m, dict)]
+                    if isinstance(models, list)
+                    else []
+                ),
+            )
+    return [], []
+
+
+def _inference_provider_id(raw: Any) -> Optional[str]:
+    """Return a usable high-level provider id for an OGX provider_id, or None."""
+    if not isinstance(raw, str):
+        return None
+    conditional = _CONDITIONAL_ID.match(raw)
+    if conditional:
+        return conditional.group(1)
+    return raw if _PROVIDER_ID.match(raw) else None
+
+
+def _derive_allowed_models(
+    provider_id: str, ogx_models: list[dict[str, Any]], ogx_allowed: Any
+) -> list[dict[str, Any]]:
+    """Build ``allowed_models`` entries for one provider from the OGX model list."""
+    allowed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for model in ogx_models:
+        if model.get("provider_id") != provider_id:
+            continue
+        name = model.get("model_id")
+        if not isinstance(name, str) or not name or name in seen:
+            continue
+        seen.add(name)
+        entry: dict[str, Any] = {
+            "name": name,
+            "provider_model_id": model.get("provider_model_id") or name,
+        }
+        if model.get("model_type") in _MODEL_TYPES:
+            entry["model_type"] = model["model_type"]
+        allowed.append(entry)
+    if not allowed and isinstance(ogx_allowed, list):
+        for name in ogx_allowed:
+            if isinstance(name, str) and name and name not in seen:
+                seen.add(name)
+                allowed.append({"name": name, "provider_model_id": name})
+    return allowed
+
+
+def _derive_one_provider(
+    provider: dict[str, Any], ogx_models: list[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    """Derive one ``inference.providers`` entry from one OGX inference provider.
+
+    Parameters:
+        provider: One ``providers.inference`` entry of the OGX configuration.
+        ogx_models: The models the same source registers.
+
+    Returns:
+        The derived entry, or None when the provider has no registry
+        equivalent, an unusable id, or is an embedding provider without
+        registered models (the entry would be invalid).
+
+    """
+    ogx_type = provider.get("provider_type")
+    hl_type = OGX_TO_INFERENCE_TYPE.get(ogx_type) if isinstance(ogx_type, str) else None
+    provider_id = _inference_provider_id(provider.get("provider_id"))
+    if hl_type is None or provider_id is None:
+        return None
+    raw_config: dict[str, Any] = (
+        provider["config"] if isinstance(provider.get("config"), dict) else {}
+    )
+    config: dict[str, Any] = {}
+    extra: dict[str, Any] = {}
+    for key, value in raw_config.items():
+        if value is None or key == "allowed_models":
+            continue
+        field = INFERENCE_CONFIG_KEYS[hl_type].get(key)
+        if field is not None:
+            config.setdefault(field, value)
+        else:
+            extra[key] = value
+    allowed = _derive_allowed_models(
+        provider_id, ogx_models, raw_config.get("allowed_models")
+    )
+    if hl_type in EMBEDDING_PROVIDER_TYPES and not allowed:
+        return None
+    entry: dict[str, Any] = {"type": hl_type, "id": provider_id}
+    if config:
+        entry["config"] = config
+    if extra:
+        entry["extra"] = extra
+    if allowed:
+        entry["allowed_models"] = allowed
+        entry["skip_model_discovery"] = True
+    return entry
+
+
+def derive_inference_providers(
+    lcs_config: dict[str, Any], config_file_dir: Optional[str] = None
+) -> list[dict[str, Any]]:
+    """Derive ``inference.providers`` from the OGX inference providers of a configuration.
+
+    Since 0.8 the service serves inference through the providers declared
+    under ``inference.providers``; the inference providers of a
+    ``native_override`` or profile reach OGX but not the service. A
+    configuration that declares none gets them derived here, so a
+    lift-and-shift migrated file and a converted two-file one keep working
+    until OGX is removed from Lightspeed Core. A declared
+    ``inference.providers`` list always wins untouched.
+
+    Each OGX provider with a registry equivalent (see
+    :data:`OGX_TO_INFERENCE_TYPE`) becomes one entry: the OGX ``provider_id``
+    is the ``id``, the config keys are mapped through
+    :data:`INFERENCE_CONFIG_KEYS` and the rest kept under ``extra``, and the
+    models the source registers for the provider become ``allowed_models``
+    with discovery off, so the catalog is static as it was on 0.7 and starts
+    without reaching the backend. A provider without registered models keeps
+    discovery on, as OGX did; an embedding provider without them is skipped,
+    since its entry requires an allow-list. Secrets stay as the ``${env.*}``
+    references the operator wrote; the loader resolves them with the rest of
+    the file. Providers that cannot be derived are reported with a warning.
+
+    Parameters:
+        lcs_config: Parsed lightspeed-stack.yaml, before environment
+            variables are resolved.
+        config_file_dir: Directory of the file, for a relative ``profile``.
+
+    Returns:
+        The derived entries, or an empty list when the configuration
+        declares providers itself or brings none.
+
+    """
+    inference = lcs_config.get("inference")
+    if inference is not None and not isinstance(inference, dict):
+        return []  # left to the configuration model, which reports it
+    if isinstance(inference, dict) and inference.get("providers"):
+        return []
+    ogx_providers, ogx_models = ogx_inference_sources(lcs_config, config_file_dir)
+    derived: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for provider in ogx_providers:
+        entry = _derive_one_provider(provider, ogx_models)
+        if entry is None or entry["id"] in seen_ids:
+            logger.warning(
+                "OGX inference provider %r (%s) is not derived into "
+                "inference.providers: no registry equivalent, no usable id, or an "
+                "embedding provider without registered models; the service "
+                "cannot serve models through it",
+                provider.get("provider_id"),
+                provider.get("provider_type"),
+            )
+            continue
+        seen_ids.add(entry["id"])
+        derived.append(entry)
+    return derived
+
+
+def inference_providers_snippet(derived: list[dict[str, Any]]) -> str:
+    """Return the YAML an operator pastes into lightspeed-stack.yaml for ``derived``."""
+    return yaml.safe_dump(
+        {"inference": {"providers": derived}}, sort_keys=False, default_flow_style=False
+    ).rstrip()
+
+
+def derive_inference_providers_at_load(
+    lcs_config: dict[str, Any], config_file: str
+) -> dict[str, Any]:
+    """Add derived ``inference.providers`` to a configuration that declares none.
+
+    The loader's entry point around :func:`derive_inference_providers`: when
+    something is derived, the returned copy carries it and one ERROR line
+    prints the block to declare, so the operator can paste it and the
+    derivation stops. The compatibility ends when OGX is removed from
+    Lightspeed Core, 1.0 at the latest.
+
+    Parameters:
+        lcs_config: Parsed lightspeed-stack.yaml, before environment
+            variables are resolved.
+        config_file: Path of the loaded file, for the log line and a
+            relative ``profile``.
+
+    Returns:
+        A copy with the derived providers, or ``lcs_config`` itself when
+        nothing is derived.
+
+    """
+    derived = derive_inference_providers(
+        lcs_config, os.path.dirname(os.path.abspath(config_file))
+    )
+    if not derived:
+        return lcs_config
+    result = copy.deepcopy(lcs_config)
+    inference = result.get("inference")
+    if not isinstance(inference, dict):
+        inference = {}
+        result["inference"] = inference
+    inference["providers"] = derived
+    logger.error(
+        "%s declares no inference.providers; since 0.8 the service serves "
+        "inference through them, not through the OGX providers of "
+        "native_override or a profile. %d provider(s) were derived from the OGX "
+        "configuration for this start. Declare them for good by adding this "
+        "block to the file (then native_override may drop its inference part):"
+        "\n%s\nThis compatibility ends when OGX is removed from Lightspeed "
+        "Core, 1.0 at the latest. See %s",
+        config_file,
+        len(derived),
+        inference_providers_snippet(derived),
+        INFERENCE_PROVIDERS_DOC,
+    )
+    return result
+
+
 def migrate_config_dumb(
     run_yaml_path: str,
     lightspeed_yaml_path: str,
@@ -1878,6 +2196,29 @@ def migrate_config_dumb(
     fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as file:
         yaml.dump(lcs_config, file, Dumper=YamlDumper, default_flow_style=False)
+        # Since 0.8 the service serves inference through inference.providers.
+        # The migrated file declares none, so the service derives them at
+        # every start (with an ERROR line) until OGX is removed; the block it
+        # derives is written here as a comment for the operator to adopt.
+        derived = derive_inference_providers(
+            lcs_config, os.path.dirname(os.path.abspath(lightspeed_yaml_path))
+        )
+        if derived:
+            file.write(
+                "\n# Since 0.8 the service serves inference through "
+                "inference.providers, which this\n# file does not declare: "
+                "they are derived from native_override at every start, with "
+                "an\n# ERROR line, until OGX is removed. Declare them for good "
+                "by uncommenting this block\n# (native_override may then drop "
+                "its inference part):\n"
+            )
+            for line in inference_providers_snippet(derived).splitlines():
+                file.write(f"# {line}\n" if line else "#\n")
+            logger.info(
+                "Wrote %d derived inference.providers entries as a comment block "
+                "to adopt; the service derives them at start until then",
+                len(derived),
+            )
     os.chmod(output_path, 0o600)
 
 
