@@ -1834,7 +1834,7 @@ OGX_TO_INFERENCE_TYPE: Final[dict[str, str]] = {
 INFERENCE_CONFIG_KEYS: Final[dict[str, dict[str, str]]] = {
     "openai": {"api_key": "api_key", "base_url": "base_url", "url": "base_url"},
     "azure": {
-        "api_key": "api_key",
+        "api_key": "api_key",  # nosec B105 - a config key name, not a secret
         "api_base": "base_url",
         "base_url": "base_url",
         "api_version": "api_version",
@@ -1844,16 +1844,16 @@ INFERENCE_CONFIG_KEYS: Final[dict[str, dict[str, str]]] = {
         "region_name": "region",
         "region": "region",
         "profile_name": "profile_name",
-        "api_key": "api_key",
+        "api_key": "api_key",  # nosec B105 - a config key name, not a secret
     },
     "vllm": {
-        "api_token": "api_key",
-        "api_key": "api_key",
+        "api_token": "api_key",  # nosec B105 - a config key name, not a secret
+        "api_key": "api_key",  # nosec B105 - a config key name, not a secret
         "url": "base_url",
         "base_url": "base_url",
     },
     "watsonx": {
-        "api_key": "api_key",
+        "api_key": "api_key",  # nosec B105 - a config key name, not a secret
         "project_id": "project_id",
         "url": "base_url",
         "base_url": "base_url",
