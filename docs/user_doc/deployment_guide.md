@@ -94,7 +94,8 @@ ways it can drive the underlying OGX:
    `run.yaml`. It was deprecated in release 0.6 and left the configuration
    model in release 0.8; a configuration that still sets it is converted in
    memory at every start, as `--migrate-config` would convert it, and logs an
-   error that names the command. The conversion ends when OGX is removed from
+   error that names the command; its `inference.providers` are derived from
+   the `run.yaml` the same way. The conversion ends when OGX is removed from
    Lightspeed Core, 1.0 at the latest. See
    [Migrating from the legacy two-file configuration](#migrating-from-the-legacy-two-file-configuration).
 
@@ -282,7 +283,14 @@ llama_stack:
    the migrated file otherwise carries them onto disk verbatim (the
    synthesized output is written owner-only, mode 0600, as a safety net).
 
-4. Swap the file in (`mv lightspeed-stack-unified.yaml
+4. Adopt the `inference.providers` block the tool appended as a comment at
+   the end of the file. Since release 0.8 the service serves inference
+   through `inference.providers`, not through the inference providers of
+   the lifted `run.yaml`; until the block is declared, the service derives
+   it at every start and logs an ERROR line with the same content. See
+   [Inference providers: derived at start, declare them for good](../migrations/v0.8.0.md#inference-providers-derived-at-start-declare-them-for-good).
+
+5. Swap the file in (`mv lightspeed-stack-unified.yaml
    lightspeed-stack.yaml`), delete the now-unused external `run.yaml`
    mount/copy, and restart. OGX behavior is identical: synthesis
    starts from an empty baseline and deep-merges only your lifted
